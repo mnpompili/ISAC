@@ -1,14 +1,96 @@
 import numpy as np
 import itertools
+import scipy.stats
+import scipy.sparse
 from numba import njit, prange
 
-def skip_duplicate_extensions(l_array0):
+def prepare_spikes(spikes):
+
+    spikes = np.asarray(spikes, dtype=np.float64)
+    if spikes.ndim != 2 or spikes.shape[1] != 2:
+        raise ValueError("spikes must be an (n, 2) array: [timestamp, unitID]")
+    ids = spikes[:,1]
+    if np.any(ids != np.round(ids)) or ids.min() < 1:
+        raise ValueError("unit IDs must be positive integers (1-based)")
+
+    spikes = spikes[np.lexsort((spikes[:,1], spikes[:,0]))] # sort by time, then by id
+    times = np.ascontiguousarray(spikes[:,0])
+    units = spikes[:,1].astype(np.int64) - 1 # 0-based ids from here on
+    n_units = int(units.max()) + 1
+
+    # flat times
+    order = np.argsort(units, kind="stable") # group by unit, keep time order
+    flat_times = np.ascontiguousarray(times[order]) # each unit's spikes back to back, sorted
+    n_spikes = np.bincount(units, minlength=n_units) # n spikes per unit
+    offsets = np.zeros(n_units + 1, dtype=np.int64)
+    np.cumsum(n_spikes, out=offsets[1:]) # unit u's spike times: flat_times[offsets[u]:offsets[u+1]]
+
+    return times, units, n_units, flat_times, offsets, n_spikes
+
+
+def merge_assemblies(asmb, limit3=False, chunk=2000):
+    """Remove duplicate assemblies and those contained in a larger one.
+    asmb: bool (n_assemblies, n_units), one assembly per row.
+    Rows come back sorted like MATLAB's unique(...,'rows')."""
+    asmb = np.asarray(asmb, dtype=bool)
+    if asmb.shape[0] == 0:
+        return asmb
+    asmb = np.unique(asmb.astype(np.uint8), axis=0).astype(bool) # unique + sort
+    sizes = asmb.sum(axis=1)
+    S = scipy.sparse.csr_matrix(asmb.astype(np.int32))
+    St = S.T.tocsr()
+    contained = np.zeros(asmb.shape[0], dtype=bool)
+    for a in range(0, asmb.shape[0], chunk):
+        O = (S[a:a+chunk] @ St).tocoo() # overlaps of rows a..a+chunk
+        rows = O.row + a
+        # row `rows` is contained in column `O.col` (a different, bigger row)
+        hit = (O.data == sizes[rows]) & (rows != O.col)
+        contained[rows[hit]] = True
+    asmb = asmb[~contained]
+    if limit3:
+        asmb = asmb[asmb.sum(axis=1) >= 3]
+    return asmb
+
+# --- ISAC ---
+
+def parse_isac_inputs(n_units, window, threshold, n_min, max_size, min_size, group_id, constraints, chunk_size):
+
+    window = float(window)
+    if not window > 0:
+        raise ValueError("window must be a positive number")
+
+    # threshold: scalar -> both criteria; pair -> [affinity, unity]
+    if threshold is None: threshold = scipy.stats.norm.isf(0.005)
+    threshold = np.atleast_1d(np.asarray(threshold, dtype=np.float64)).ravel()
+    if threshold.size == 1:
+        threshold = np.full(2, threshold[0])
+    elif threshold.size != 2:
+        raise ValueError("threshold must have 1 or 2 values")
+
+    n_min = 1 if n_min is None else int(n_min)
+    max_size = n_units if max_size is None else int(max_size)
+    min_size = 3 if min_size is None else int(min_size)
+    if n_min < 1:
+        raise ValueError("n_min must be >= 1")
+    if min_size < 2:
+        raise ValueError("min_size must be >= 2")
+    if max_size < min_size:
+        raise ValueError("max_size must be >= min_size")
+    max_size = min(max_size, n_units)
+    chunk_size = 10000 if chunk_size is None else int(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1")
+
+    return window, threshold, n_min, max_size, min_size, chunk_size
+
+
+def skip_duplicate_extensions(assemblies):
     """for each parent assembly, find units whose addition would create the same candidate as an earlier parent"""
-    n_units = l_array0.shape[1]
+    n_units = assemblies.shape[1]
     seen = set()
     skip = []
-    for row in l_array0:
-        # encode members as logical array
+    for row in assemblies:
+        # encode members as bool array
         base = 0
         for m in np.flatnonzero(row):
             base |= 1 << int(m)
@@ -25,38 +107,14 @@ def skip_duplicate_extensions(l_array0):
         skip.append(np.array(dup, dtype=int))
     return skip
 
-
-def unique_rows_stable(a):
-    """equivalent of MATLAB unique(a, 'rows', 'stable')."""
-    if a.shape[0] == 0:
-        return a
-    _, idx = np.unique(a.astype(np.uint8), axis=0, return_index=True)
-    return a[np.sort(idx)]
-
-
-def unique_rows(a, return_index=False, return_inverse=False):
-    """unique(a,'rows') for equal-size sorted index rows, in the order MATLAB
-    gives for the equivalent logical matrix (= descending tuple order)."""
-    res = np.unique(a, axis=0, return_index=True, return_inverse=return_inverse)
-    u, idx = res[0][::-1], res[1][::-1]
-    if return_inverse:
-        inv = np.asarray(res[2]).reshape(-1)
-        inv = (u.shape[0] - 1) - inv               # position after reversal
-        return (u, idx, inv) if return_index else (u, inv)
-    return (u, idx) if return_index else u
-
-
-def to_bool(members, n_units):
-    out = np.zeros((members.shape[0], n_units), dtype=bool)
-    out[np.arange(members.shape[0])[:,None], members] = True
-    return out
-
 # --- extension ---
 
-def extend_assemblies(mem, skip, t, u, flat, offsets, n_spikes, w, thr, n_min, chunk):
-    """thr = (thr0, thr1). Returns parent_ids, unit_ids with z >= thr1."""
-    n_units = len(n_spikes); n_prev = mem.shape[0]
-    mem = np.ascontiguousarray(mem, dtype=np.int64)
+def extend_assemblies(members, skip, times, units, flat, offsets, n_spikes, w, thr, n_min, chunk):
+    """find candidate assemblies to extend
+    members, skip: 0-based unit indices. times: all spike times, sorted. units: 0-based unit id per spike.
+    n_spikes: n spikes per unit. thr = (thr0, thr1). Returns parent_ids, unit_ids with z >= thr1."""
+    n_units = len(n_spikes); n_prev = members.shape[0]
+    members = np.ascontiguousarray(members, dtype=np.int64)
     parents = []; units_out = []
     for a in range(0, n_prev, chunk):
         b = min(a + chunk, n_prev)
@@ -65,41 +123,33 @@ def extend_assemblies(mem, skip, t, u, flat, offsets, n_spikes, w, thr, n_min, c
         np.cumsum(lens, out=ptr[1:])
         idx = np.concatenate([skip[i] for i in range(a, b)]).astype(np.int64)
         z = np.empty((b - a, n_units))
-        extend_parallel(t, u, flat, offsets, n_spikes, mem[a:b], ptr, idx, w, float(thr[0]), n_min, z)
+        extend_parallel(times, units, flat, offsets, n_spikes, members[a:b], ptr, idx,
+                        w, float(thr[0]), n_min, z)
         with np.errstate(invalid="ignore"):
             r, c = np.nonzero(z >= thr[1])
         parents.append(r + a)
         units_out.append(c)
-    parents = np.concatenate(parents)
-    units_out = np.concatenate(units_out)
+    parents = np.concatenate(parents); units_out = np.concatenate(units_out)
     order = np.lexsort((parents, units_out)) # reproduce MATLAB's column-major order
     return parents[order], units_out[order]
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def extend_parallel(times, units, flat_times, offsets, n_spikes, members_2d,
-                 skip_ptr, skip_idx, w, thr0, n_min, z_out):
-    """members_2d: (n, k) sorted rows. z_out: (n, n_units) float64."""
-    """
-    times: all spike times, sorted. units: 0-based unit id per spike.
-    n_spikes: n spikes per unit. members, skip: 0-based unit indices.
-    Returns z (n_units,), NaN where not tested or criterion 1 failed.
-    """
-    for i in prange(members_2d.shape[0]):
-        _extend_one(times, units, flat_times, offsets, n_spikes,
-                      members_2d[i], skip_idx[skip_ptr[i]:skip_ptr[i + 1]],
-                      w, thr0, n_min, z_out[i])
+def extend_parallel(times, units, flat, offsets, n_spikes, members, skip_ptr, skip_idx, w, thr0, n_min, z_out):
+    """Returns z (n_units,), NaN where not tested or criterion 1 failed"""
+    for i in prange(members.shape[0]):
+        _extend_one(times, units, flat, offsets, n_spikes, members[i],
+                    skip_idx[skip_ptr[i]:skip_ptr[i + 1]], w, thr0, n_min, z_out[i])
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _extend_one(times, units, flat_times, offsets, n_spikes, members,
-                  skip, w, thr0, n_min, out):
+def _extend_one(times, units, flat, offsets, n_spikes, members, skip, w, thr0, n_min, out):
     n_units = n_spikes.shape[0]
     n_members = members.shape[0]
     out[:] = np.nan
 
     # assembly activations
-    stimes, scodes = _stream(flat_times, offsets, members, -1, -1)
+    stimes, scodes = _stream(flat, offsets, members, -1, -1)
     starts, ends, duration = _profile(stimes, scodes, n_members, w, False)
     if starts.shape[0] < n_min: # min number of assembly activations
         return
@@ -136,7 +186,7 @@ def _extend_one(times, units, flat_times, offsets, n_spikes, members,
     z1 = np.full((n_candidates, n_members), np.nan)
     for without in range(n_members):
         # incomplete activations (one member removed at a time)
-        stimes_inc, scodes_inc = _stream(flat_times, offsets, members, without, -1)
+        stimes_inc, scodes_inc = _stream(flat, offsets, members, without, -1)
         s, e, d = _profile(stimes_inc, scodes_inc, n_members - 1, w, True)
         counts_inc = _grouped_coverage(times, units, s, e, n_units)
         for ci in range(n_candidates):
@@ -154,26 +204,23 @@ def _extend_one(times, units, flat_times, offsets, n_spikes, members,
 
 # --- confirmation ---
 
-def confirm_assemblies(members, assembly_id, neuron_id, t, u, flat_t, offsets, n_spikes, w, thr):
-    cand = np.concatenate([members[assembly_id], neuron_id[:,None]], axis=1) # rows: assemblies to confirm
+def confirm_assemblies(members, assembly_id, unit_id, times, units, flat, offsets, n_spikes, w, thr):
+    """confirm candidate extensions, Returns (n,) bool"""
+    cand = np.concatenate([members[assembly_id], unit_id[:,None]], axis=1) # rows: assemblies to confirm
     passes = np.empty(cand.shape[0], dtype=np.bool_)
-    confirm_parallel(t, u, flat_t, offsets, n_spikes, np.ascontiguousarray(cand, dtype=np.int64),
-                 neuron_id.astype(np.int64), w, float(thr[0]), float(thr[1]), False, passes)
+    confirm_parallel(times, units, flat, offsets, n_spikes, np.ascontiguousarray(cand, dtype=np.int64),
+                 unit_id.astype(np.int64), w, float(thr[0]), float(thr[1]), False, passes)
     return passes
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def confirm_parallel(times, units, flat_times, offsets, n_spikes, cand_members,
-                 new_units, w, thr0, thr1, nan_fails, passes):
-    """cand_members: (n, k+1) sorted rows. new_units: (n,) unit ids.
-    passes: (n,) bool output."""
+def confirm_parallel(times, units, flat, offsets, n_spikes, cand_members, new_units, w, thr0, thr1, nan_fails, passes):
     for i in prange(cand_members.shape[0]):
-        passes[i] = _confirm_one(times, units, flat_times, offsets, n_spikes,
-                                 cand_members[i], new_units[i], w,
-                                 thr0, thr1, nan_fails)
+        passes[i] = _confirm_one(times, units, flat, offsets, n_spikes, cand_members[i],
+                                 new_units[i], w, thr0, thr1, nan_fails)
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _confirm_one(times, units, flat_times, offsets, n_spikes, members,
+def _confirm_one(times, units, flat, offsets, n_spikes, members,
                  new_unit, w, thr0, thr1, nan_fails):
     """members: sorted unit ids (size >= 3). new_unit: unit id to skip."""
     n_units = n_spikes.shape[0]
@@ -185,125 +232,152 @@ def _confirm_one(times, units, flat_times, offsets, n_spikes, members,
             continue
 
         # complete activations of the other members (no zero patch, as in MATLAB)
-        st, sc = _stream(flat_times, offsets, members, jp, -1)
-        starts, ends, dur = _profile(st, sc, n_others, w, False)
+        stimes, scodes = _stream(flat, offsets, members, jp, -1)
+        starts, ends, duration = _profile(stimes, scodes, n_others, w, False)
         counts = _grouped_coverage(times, units, starts, ends, n_units)
 
-        g = 0.0
+        count_nonmember = 0.0 # n nonmember spikes inside act
         for u in range(n_units):
-            g += counts[u]
-        n_non = float(times.shape[0])
+            count_nonmember += counts[u]
+        n_nonmember = float(times.shape[0]) # total n nonmember spikes
         for t in range(n_members):
             if t != jp:
-                g -= counts[members[t]]
-                n_non -= n_spikes[members[t]]
+                count_nonmember -= counts[members[t]]
+                n_nonmember -= n_spikes[members[t]]
         count = float(counts[j])
         nj = float(n_spikes[j])
 
         # criterion 1 (non-members include j itself, as in MATLAB)
-        z1 = _z_test(count, nj, g, n_non)
-        if z1 < thr0 or (nan_fails and z1 != z1):
-            return False
+        z1 = _z_test(count, nj, count_nonmember, n_nonmember)
+        if not (z1 > thr0): return False
+        #if z1 < thr0 or (nan_fails and z1 != z1):
+        #    return False
 
         # criterion 2: remove one more member at a time
-        for wo in range(n_others):
-            pos = wo if wo < jp else wo + 1        # position in `members`
-            st2, sc2 = _stream(flat_times, offsets, members, jp, pos)
-            s2, e2, d2 = _profile(st2, sc2, n_others - 1, w, True)
-            c = _count_unit(flat_times, offsets[j], offsets[j + 1], s2, e2)
-            c_inc = c / d2 * dur
+        for without in range(n_others):
+            pos = without if without < jp else without + 1 # position in `members`
+            stimes_inc, scodes_inc = _stream(flat, offsets, members, jp, pos)
+            s, e, d = _profile(stimes_inc, scodes_inc, n_others - 1, w, True)
+            c = _count_unit(flat, offsets[j], offsets[j+1], s, e)
+            c_inc = c / d * duration
             z2 = _z_test(count, nj, c_inc, nj)
-            if z2 < thr1 or (nan_fails and z2 != z2):
-                return False
+            if not (z2 > thr1): return False
+            #if z2 < thr1 or (nan_fails and z2 != z2):
+            #    return False
     return True
 
 # --- defragmentation ---
 
-def prune(assemblies, n_units, cs, relaxed):
-    """Repeat the two 'non-extendable' removals until nothing changes.
-    Returns (candidates, list of removed blocks in MATLAB's append order)."""
-    cand, nonext = assemblies, []
+def prune(assemblies, n_units, size, relaxed):
+    """find candidates assemblies to merge, drop those which have no partners or contain
+    units that are not in enough cliques. size: current size. relaxed: tol > 0"""
+    #candidates = assemblies; non_extendable = []
+    keep = np.ones(assemblies.shape[0], dtype=bool)
+    candidates = assemblies.copy()
     while True:
-        n0 = cand.shape[0]
-        if n0 > 1:                                    # MATLAB: NaN max for a lone row
-            drop = ~_has_partner(cand, n_units)
-            nonext.append(cand[drop])
-            cand = cand[~drop]
-        cnt = np.bincount(cand.ravel(), minlength=n_units)
-        possible = cnt >= cs - int(relaxed)
-        bad = ~possible[cand].all(axis=1)
-        nonext.append(cand[bad])
-        cand = cand[~bad]
-        if cand.shape[0] == n0 or cand.shape[0] == 0:
-            return cand, nonext
+        n0 = candidates.shape[0]
+        if n0 > 1: # VERIFY MATLAB: NaN max for a lone row
+            ok = _has_partner(candidates, n_units) # drop candidates with no partner
+            candidates = candidates[ok]
+            keep[keep] = ok
+        cnt = np.bincount(candidates.ravel(), minlength=n_units) # cnt[u]: n candidates containing unit u
+        possible = cnt >= size - int(relaxed) # possible[u]: True if unit u appears in enough cliques
+        ok = possible[candidates].all(axis=1) # drop assemblies with non-possible units
+        candidates = candidates[ok]
+        keep[keep] = ok
+        if candidates.shape[0] == n0 or candidates.shape[0] == 0:
+            return candidates, assemblies[~keep]
 
 
-def find_cliques(cand, n_units, cs, tri_keys, tol):
-    """Port of the `for j` loop. Returns (combos (n, cs+1), hits list)."""
-    m = cand.shape[0]
-    flat = cand.ravel()
+def _has_partner(assemblies, n_units, chunk=2000):
+    """has[i] = True if any assembly j != i shares >= 2 members"""
+    m, k = assemblies.shape
+    S = scipy.sparse.csr_matrix((np.ones(m * k, np.int32), assemblies.ravel(),
+                           np.arange(0, m * k + 1, k)), shape=(m, n_units))
+    St = S.T.tocsr()
+    has = np.zeros(m, dtype=bool)
+    for a in range(0, m, chunk):
+        O = (S[a:a + chunk] @ St).tocoo()
+        sel = (O.data >= 2) & (O.col != O.row + a) # drop the diagonal
+        has[a + O.row[sel]] = True
+    return has
+
+
+def find_cliques(candidates, n_units, size, tri_keys, tol):
+    """cliques: candidates + 1 unit whose 3-member subassemblies are in `tri_keys`
+    Returns cliques, hits: assembly idx that generated each clique"""
+    m = candidates.shape[0]
+    flat = candidates.ravel() # flatp[i] belongs to row i // size in candidates
     order = np.argsort(flat, kind="stable")
-    inv_rows = order // cs                             # rows per unit, ascending
+    inv_rows = order // size # rows that contain unit u: inv_rows[inv_ptr[u]:inv_ptr[u+1]]
     inv_ptr = np.zeros(n_units + 1, dtype=np.int64)
     np.cumsum(np.bincount(flat, minlength=n_units), out=inv_ptr[1:])
-    tri_idx = np.array(list(itertools.combinations(range(cs + 1), 3)),
-                       dtype=np.int64)
+    tri_idx = np.array(list(itertools.combinations(range(size + 1),3)), dtype=np.int64)
 
     out_c, out_h = [], []
     for j in range(m):
-        row = cand[j]
+        row = candidates[j]
         parts = []
         for u in row:
-            l = inv_rows[inv_ptr[u]:inv_ptr[u + 1]]
-            parts.append(l[np.searchsorted(l, j, side="right"):])   # rows after j
+            l = inv_rows[inv_ptr[u]:inv_ptr[u+1]] # rows containing unit u
+            parts.append(l[np.searchsorted(l, j, side="right"):]) # rows after j
         r = np.concatenate(parts)
         if r.size == 0:
             continue
         ids, cnt = np.unique(r, return_counts=True)
-        ext = ids[cnt == cs - 1]                       # share exactly cs-1 members
-        if ext.size == 0:
+        extendable = ids[cnt == size - 1] # candidates sharing exactly size-1 members with 'row'
+        if extendable.size == 0:
             continue
-        ext_rows = cand[ext]
-        y = ext_rows[~np.isin(ext_rows, row)]          # the one new unit per ext
+        ext_rows = candidates[extendable]
+        y = ext_rows[~np.isin(ext_rows, row)] # the one new unit per extendable candidate
         uy, inv, ycnt = np.unique(y, return_inverse=True, return_counts=True)
-        keep = ycnt[np.asarray(inv).reshape(-1)] >= 2  # MATLAB's possibleNeurons filter
+        keep = ycnt[np.asarray(inv).reshape(-1)] >= 2 # MATLAB's possibleNeurons filter VERIFY
         if not keep.any():
             continue
-        ext, y = ext[keep], y[keep]
-        uy = np.unique(y)[::-1]                        # MATLAB unique-rows order
+        extendable = extendable[keep]; y =  y[keep]
+        uy = np.unique(y)[::-1] # MATLAB unique-rows order
         combos = np.sort(np.concatenate(
-            [np.broadcast_to(row, (uy.size, cs)), uy[:, None]], axis=1), axis=1)
-        ok = _missing_fraction(combos, tri_keys, n_units, tri_idx) <= tol
+            [np.broadcast_to(row, (uy.size, size)), uy[:, None]], axis=1), axis=1)
+        ok = _missing_fraction(combos, tri_keys, n_units, tri_idx) <= tol # fraction of 3-subassemblies in 'triplets'
         for yy, c in zip(uy[ok], combos[ok]):
             out_c.append(c)
-            out_h.append(np.concatenate(([j], ext[y == yy])))
+            out_h.append(np.concatenate(([j], extendable[y == yy])))
     if not out_c:
-        return np.empty((0, cs + 1), dtype=np.int64), []
+        return np.empty((0, size + 1), dtype=np.int64), []
     return np.stack(out_c), out_h
 
 
-def rate_ssa_assemblies(members, t, u, flat_t, offsets, n_spikes, w, thr, n_min):
+def _missing_fraction(combos, tri_keys, n_units, tri_idx):
+    """Fraction of each clique's 3-subsets that are not in `triplets`."""
+    if tri_keys.size == 0:
+        return np.ones(combos.shape[0])
+    N = np.int64(n_units)
+    keys = ((combos[:,tri_idx[:, 0]] * N + combos[:,tri_idx[:, 1]]) * N
+            + combos[:,tri_idx[:, 2]])
+    pos = np.minimum(np.searchsorted(tri_keys, keys), tri_keys.size - 1)
+    return (tri_keys[pos] != keys).mean(axis=1)
+
+
+def rate_cliques(members, times, units, flat, offsets, n_spikes, w, thr, n_min):
     """members: (n, k) sorted unit ids, one candidate per row. Returns bool (n,)."""
     passes = np.empty(members.shape[0], dtype=np.bool_)
-    rate_ssa_parallel(t, u, flat_t, offsets, n_spikes,
-                      np.ascontiguousarray(members, dtype=np.int64),
-                      w, float(thr), int(n_min), False, passes)
+    rate_cliques_parallel(times, units, flat, offsets, n_spikes,
+                      np.ascontiguousarray(members,dtype=np.int64), w, float(thr), int(n_min), False, passes)
     return passes
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def rate_ssa_parallel(times, units, flat_times, offsets, n_spikes, cand_members,
+def rate_cliques_parallel(times, units, flat, offsets, n_spikes, cand_members,
                       w, thr, n_min, nan_fails, passes):
     """cand_members: (n, k) sorted rows. passes: (n,) bool output."""
     for i in prange(cand_members.shape[0]):
-        passes[i] = _rate_ssa_one(times, units, flat_times, offsets, n_spikes,
+        passes[i] = _rate_one(times, units, flat, offsets, n_spikes,
                                   cand_members[i], w, thr, n_min, nan_fails)
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _rate_ssa_one(times, units, flat_times, offsets, n_spikes, members,
-                  w, thr, n_min, nan_fails):
-    """Affinity criterion only, for every member. members: sorted, size >= 3."""
+def _rate_one(times, units, flat, offsets, n_spikes, members, w, thr, n_min, nan_fails):
+    """Affinity criterion only, for every member  (non-members include j itself). members: sorted, size >= 3."""
     n_units = n_spikes.shape[0]
     n_members = members.shape[0]
     n_others = n_members - 1
@@ -314,27 +388,59 @@ def _rate_ssa_one(times, units, flat_times, offsets, n_spikes, members,
             return False
 
         # complete activations of the other members (no zero patch, as in MATLAB)
-        st, sc = _stream(flat_times, offsets, members, jp, -1)
-        starts, ends, dur = _profile(st, sc, n_others, w, True)
+        stimes, scodes = _stream(flat, offsets, members, jp, -1)
+        starts, ends, dur = _profile(stimes, scodes, n_others, w, True)
         counts = _grouped_coverage(times, units, starts, ends, n_units)
         if starts.shape[0] < n_min: # min number of assembly activations
             return False
 
-        g = 0.0
-        for q in range(n_units):
-            g += counts[q]
-        n_non = float(times.shape[0])
+        count_nonmember = 0.0
+        for u in range(n_units):
+            count_nonmember += counts[u]
+        n_nonmember = float(times.shape[0])
         for t in range(n_members):
             if t != jp:
-                g -= counts[members[t]]            # non-members include j itself
-                n_non -= n_spikes[members[t]]
+                count_nonmember -= counts[members[t]]
+                n_nonmember -= n_spikes[members[t]]
 
-        z = _z_test(float(counts[j]), nj, g, n_non)
+        z = _z_test(float(counts[j]), nj, count_nonmember, n_nonmember)
         if z < thr or (nan_fails and z != z):      # NaN passes, as in MATLAB
             return False
     return True
 
 # --- low-level helpers ---
+
+def unique_rows_stable(a):
+    """Equivalent of MATLAB unique(a, 'rows', 'stable')"""
+    if a.shape[0] == 0:
+        return a
+    _, idx = np.unique(a.astype(np.uint8), axis=0, return_index=True)
+    return a[np.sort(idx)]
+
+
+def unique_rows(a, return_index=False, return_inverse=False):
+    """Equivalent of MATLAB unique(a,'rows') for equal-size sorted index rows, in the order MATLAB
+    gives for the equivalent logical matrix (= descending tuple order)."""
+    res = np.unique(a, axis=0, return_index=True, return_inverse=return_inverse)
+    u, idx = res[0][::-1], res[1][::-1]
+    if return_inverse:
+        inv = np.asarray(res[2]).reshape(-1)
+        inv = (u.shape[0] - 1) - inv               # position after reversal
+        return (u, idx, inv) if return_index else (u, inv)
+    return (u, idx) if return_index else u
+
+
+def to_bool(members, n_units):
+    """Members to boolean representation of assemblies"""
+    out = np.zeros((members.shape[0], n_units), dtype=bool)
+    out[np.arange(members.shape[0])[:,None], members] = True
+    return out
+
+
+def to_members(assemblies, size):
+    """Boolean to members representation of assemblies"""
+    return np.nonzero(assemblies)[1].reshape(-1, size).astype(np.int64)
+
 
 @njit(cache=True, nogil=True)
 def _stream(flat_times, offsets, members, skip_a, skip_b):

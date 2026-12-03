@@ -85,7 +85,7 @@ def parse_isac_inputs(n_units, window, threshold, n_min, max_size, min_size, gro
 
 
 def skip_duplicate_extensions(assemblies):
-    """for each parent assembly, find units whose addition would create the same candidate as an earlier parent"""
+    """For each parent assembly, find units whose addition would create the same candidate as an earlier parent."""
     n_units = assemblies.shape[1]
     seen = set()
     skip = []
@@ -110,7 +110,7 @@ def skip_duplicate_extensions(assemblies):
 # --- extension ---
 
 def extend_assemblies(members, skip, times, units, flat, offsets, n_spikes, w, thr, n_min, chunk):
-    """find candidate assemblies to extend
+    """Find candidate assemblies to extend.
     members, skip: 0-based unit indices. times: all spike times, sorted. units: 0-based unit id per spike.
     n_spikes: n spikes per unit. thr = (thr0, thr1). Returns parent_ids, unit_ids with z >= thr1."""
     n_units = len(n_spikes); n_prev = members.shape[0]
@@ -150,7 +150,7 @@ def _extend_one(times, units, flat, offsets, n_spikes, members, skip, w, thr0, n
 
     # assembly activations
     stimes, scodes = _stream(flat, offsets, members, -1, -1)
-    starts, ends, duration = _profile(stimes, scodes, n_members, w, False)
+    starts, ends, duration = _profile(stimes, scodes, n_members, w)
     if starts.shape[0] < n_min: # min number of assembly activations
         return
     counts = _grouped_coverage(times, units, starts, ends, n_units) # n spikes in activations per unit
@@ -187,11 +187,11 @@ def _extend_one(times, units, flat, offsets, n_spikes, members, skip, w, thr0, n
     for without in range(n_members):
         # incomplete activations (one member removed at a time)
         stimes_inc, scodes_inc = _stream(flat, offsets, members, without, -1)
-        s, e, d = _profile(stimes_inc, scodes_inc, n_members - 1, w, True)
+        s, e, d = _profile(stimes_inc, scodes_inc, n_members - 1, w)
         counts_inc = _grouped_coverage(times, units, s, e, n_units)
         for ci in range(n_candidates):
             u = candidates[ci]
-            c_inc = counts_inc[u] / d * duration # normalize for duration: make incomplete and complete counts comparable
+            c_inc = counts_inc[u] / d * duration if d > 0.0 else 0.0 # normalize for duration: make incomplete and complete counts comparable
             z1[ci, without] = _z_test(float(counts[u]), float(n_spikes[u]), c_inc, float(n_spikes[u])) # chi-square test
 
     for ci in range(n_candidates): # NaN-ignoring min, NaN if all NaN
@@ -209,19 +209,18 @@ def confirm_assemblies(members, assembly_id, unit_id, times, units, flat, offset
     cand = np.concatenate([members[assembly_id], unit_id[:,None]], axis=1) # rows: assemblies to confirm
     passes = np.empty(cand.shape[0], dtype=np.bool_)
     confirm_parallel(times, units, flat, offsets, n_spikes, np.ascontiguousarray(cand, dtype=np.int64),
-                 unit_id.astype(np.int64), w, float(thr[0]), float(thr[1]), False, passes)
+                 unit_id.astype(np.int64), w, float(thr[0]), float(thr[1]), passes)
     return passes
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def confirm_parallel(times, units, flat, offsets, n_spikes, cand_members, new_units, w, thr0, thr1, nan_fails, passes):
+def confirm_parallel(times, units, flat, offsets, n_spikes, cand_members, new_units, w, thr0, thr1, passes):
     for i in prange(cand_members.shape[0]):
         passes[i] = _confirm_one(times, units, flat, offsets, n_spikes, cand_members[i],
-                                 new_units[i], w, thr0, thr1, nan_fails)
+                                 new_units[i], w, thr0, thr1)
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _confirm_one(times, units, flat, offsets, n_spikes, members,
-                 new_unit, w, thr0, thr1, nan_fails):
+def _confirm_one(times, units, flat, offsets, n_spikes, members, new_unit, w, thr0, thr1):
     """members: sorted unit ids (size >= 3). new_unit: unit id to skip."""
     n_units = n_spikes.shape[0]
     n_members = members.shape[0]
@@ -233,7 +232,7 @@ def _confirm_one(times, units, flat, offsets, n_spikes, members,
 
         # complete activations of the other members (no zero patch, as in MATLAB)
         stimes, scodes = _stream(flat, offsets, members, jp, -1)
-        starts, ends, duration = _profile(stimes, scodes, n_others, w, False)
+        starts, ends, duration = _profile(stimes, scodes, n_others, w)
         counts = _grouped_coverage(times, units, starts, ends, n_units)
 
         count_nonmember = 0.0 # n nonmember spikes inside act
@@ -250,26 +249,43 @@ def _confirm_one(times, units, flat, offsets, n_spikes, members,
         # criterion 1 (non-members include j itself, as in MATLAB)
         z1 = _z_test(count, nj, count_nonmember, n_nonmember)
         if not (z1 > thr0): return False
-        #if z1 < thr0 or (nan_fails and z1 != z1):
-        #    return False
 
         # criterion 2: remove one more member at a time
         for without in range(n_others):
             pos = without if without < jp else without + 1 # position in `members`
             stimes_inc, scodes_inc = _stream(flat, offsets, members, jp, pos)
-            s, e, d = _profile(stimes_inc, scodes_inc, n_others - 1, w, True)
+            s, e, d = _profile(stimes_inc, scodes_inc, n_others - 1, w)
             c = _count_unit(flat, offsets[j], offsets[j+1], s, e)
-            c_inc = c / d * duration
+            c_inc = c / d * duration  if d > 0.0 else 0.0
             z2 = _z_test(count, nj, c_inc, nj)
             if not (z2 > thr1): return False
-            #if z2 < thr1 or (nan_fails and z2 != z2):
-            #    return False
     return True
 
 # --- defragmentation ---
 
+def parse_defrag_inputs(n_units, assemblies, window, threshold, n_min, tolerance):
+
+    assemblies = np.asarray(assemblies, dtype=bool)
+    if assemblies.shape[1] != n_units:
+        raise ValueError("assemblies columns must equal the number of units in spikes")
+    if n_units ** 3 >= 2 ** 63:
+        raise ValueError("too many units for int64 triplet keys")
+
+    window = float(window)
+    if not window > 0:
+        raise ValueError("window must be a positive number")
+    threshold = scipy.stats.norm.isf(0.005) if threshold is None else float(threshold)
+    n_min = 0 if n_min is None else int(n_min)
+    if n_min < 0:
+        raise ValueError("n_min must be >= 0")
+    tolerance = 0.0 if tolerance is None else float(tolerance)
+    if not 0.0 <= tolerance <= 1.0:
+        raise ValueError("tolerance must be between 0 and 1")
+
+    return assemblies, window, threshold, n_min, tolerance
+
 def prune(assemblies, n_units, size, relaxed):
-    """find candidates assemblies to merge, drop those which have no partners or contain
+    """Find candidates assemblies to merge, drop those which have no partners or contain
     units that are not in enough cliques. size: current size. relaxed: tol > 0"""
     #candidates = assemblies; non_extendable = []
     keep = np.ones(assemblies.shape[0], dtype=bool)
@@ -362,22 +378,22 @@ def rate_cliques(members, times, units, flat, offsets, n_spikes, w, thr, n_min):
     """members: (n, k) sorted unit ids, one candidate per row. Returns bool (n,)."""
     passes = np.empty(members.shape[0], dtype=np.bool_)
     rate_cliques_parallel(times, units, flat, offsets, n_spikes,
-                      np.ascontiguousarray(members,dtype=np.int64), w, float(thr), int(n_min), False, passes)
+                      np.ascontiguousarray(members,dtype=np.int64), w, float(thr), int(n_min), passes)
     return passes
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
 def rate_cliques_parallel(times, units, flat, offsets, n_spikes, cand_members,
-                      w, thr, n_min, nan_fails, passes):
+                      w, thr, n_min, passes):
     """cand_members: (n, k) sorted rows. passes: (n,) bool output."""
     for i in prange(cand_members.shape[0]):
         passes[i] = _rate_one(times, units, flat, offsets, n_spikes,
-                                  cand_members[i], w, thr, n_min, nan_fails)
+                                  cand_members[i], w, thr, n_min)
 
 
 @njit(cache=True, nogil=True, error_model="numpy")
-def _rate_one(times, units, flat, offsets, n_spikes, members, w, thr, n_min, nan_fails):
-    """Affinity criterion only, for every member  (non-members include j itself). members: sorted, size >= 3."""
+def _rate_one(times, units, flat, offsets, n_spikes, members, w, thr, n_min):
+    """Affinity criterion only, for every member (non-members include j itself). members: sorted, size >= 3."""
     n_units = n_spikes.shape[0]
     n_members = members.shape[0]
     n_others = n_members - 1
@@ -389,7 +405,7 @@ def _rate_one(times, units, flat, offsets, n_spikes, members, w, thr, n_min, nan
 
         # complete activations of the other members (no zero patch, as in MATLAB)
         stimes, scodes = _stream(flat, offsets, members, jp, -1)
-        starts, ends, dur = _profile(stimes, scodes, n_others, w, True)
+        starts, ends, dur = _profile(stimes, scodes, n_others, w)
         counts = _grouped_coverage(times, units, starts, ends, n_units)
         if starts.shape[0] < n_min: # min number of assembly activations
             return False
@@ -404,14 +420,13 @@ def _rate_one(times, units, flat, offsets, n_spikes, members, w, thr, n_min, nan
                 n_nonmember -= n_spikes[members[t]]
 
         z = _z_test(float(counts[j]), nj, count_nonmember, n_nonmember)
-        if z < thr or (nan_fails and z != z):      # NaN passes, as in MATLAB
-            return False
+        if not (z > thr): return False
     return True
 
 # --- low-level helpers ---
 
 def unique_rows_stable(a):
-    """Equivalent of MATLAB unique(a, 'rows', 'stable')"""
+    """Equivalent of MATLAB unique(a, 'rows', 'stable')."""
     if a.shape[0] == 0:
         return a
     _, idx = np.unique(a.astype(np.uint8), axis=0, return_index=True)
@@ -431,91 +446,78 @@ def unique_rows(a, return_index=False, return_inverse=False):
 
 
 def to_bool(members, n_units):
-    """Members to boolean representation of assemblies"""
+    """Members to boolean representation of assemblies."""
     out = np.zeros((members.shape[0], n_units), dtype=bool)
     out[np.arange(members.shape[0])[:,None], members] = True
     return out
 
 
 def to_members(assemblies, size):
-    """Boolean to members representation of assemblies"""
+    """Boolean to members representation of assemblies."""
     return np.nonzero(assemblies)[1].reshape(-1, size).astype(np.int64)
 
 
 @njit(cache=True, nogil=True)
 def _stream(flat_times, offsets, members, skip_a, skip_b):
-    """Merged spikes of `members` (sorted ascending) leaving out the member
-    at positions skip_a / skip_b (-1 = none). Codes = rank among kept members.
-    Stable sort keeps (time, id) order, as sortrows did."""
+    """Merged spikes of `members` (sorted ascending) leaving out the member at
+    positions skip_a / skip_b (-1 = none). code: rank among kept members."""
     total = 0
     for t in range(members.shape[0]):
         if t != skip_a and t != skip_b:
             u = members[t]
             total += offsets[u + 1] - offsets[u]
-    tt = np.empty(total)
-    cc = np.empty(total, np.int64)
-    p = 0
-    c = 0
+    times = np.empty(total)
+    codes = np.empty(total, np.int64)
+    p = 0; c = 0
     for t in range(members.shape[0]):
         if t == skip_a or t == skip_b:
             continue
         u = members[t]
         for q in range(offsets[u], offsets[u + 1]):
-            tt[p] = flat_times[q]
-            cc[p] = c
+            times[p] = flat_times[q]
+            codes[p] = c
             p += 1
         c += 1
-    order = np.argsort(tt, kind="mergesort") # stable
-    return tt[order], cc[order]
+    order = np.argsort(times, kind="mergesort") # stable
+    return times[order], codes[order]
 
 
 @njit(cache=True, nogil=True)
-def _profile(st, sc, k, w, patch_zero):
-    """Window starts/ends and overlap-corrected duration for the activations
-    of k cells. k == 1: windows around the single unit's spikes (the MATLAB
-    'pair' branch). patch_zero: apply the ==0 -> NaN patch (incomplete case)."""
+def _profile(st, sc, k, w):
+    """Window starts/ends and overlap-corrected duration for the activations of k cells. k == 1: windows
+    around the single unit's spikes. No activations -> empty arrays and duration 0.0."""
     if k == 1:
         starts = st - w / 2
         ends = st + w / 2
     else:
-        act = _common_intervals(st, sc, w, k, k - 1, 0)
+        act = _common_intervals(st, sc, w, k, k - 1)
         m = act.shape[0]
-        if m == 0:                       # MEX returns a 1x2 zero matrix
-            act = np.zeros((1, 2))
-            m = 1
         starts = np.empty(m)
         ends = np.empty(m)
         for r in range(m):
-            a = act[r, 0]
-            b = act[r, 1]
-            if patch_zero and (a == 0.0 or b == 0.0):
-                c = np.nan
-            else:
-                c = (a + b) / 2
+            c = (act[r,0] + act[r,1]) / 2
             starts[r] = c - w / 2
             ends[r] = c + w / 2
     acc = 0.0
     for r in range(starts.shape[0] - 1):
         d = starts[r + 1] - starts[r]
-        if not (d > w):                 # NaN falls through, like MATLAB
+        if d <= w:
             acc += d - w
     return starts, ends, w * starts.shape[0] + acc
 
 
 @njit(cache=True, nogil=True)
-def _common_intervals(times, codes, window, n_cells, anchor, old_end0):
-    """times: float64, sorted by (time, id)
-       codes: int64, 0-based, in {0, n_cells-1} (NOT bounds-checked)
-       anchor: 0-based anchor code"""
+def _common_intervals(times, codes, window, n_units, anchor):
+    """times: float64, sorted by (time, id). codes: int64, 0-based, in {0, n_units-1}. anchor: 0-based anchor code."""
     L = times.shape[0]
     n_anchor = 0 # count anchor spikes
     for i in range(L):
         if codes[i] == anchor:
             n_anchor += 1
     out = np.empty((n_anchor, 2)) # at most one interval per anchor spike
-    occ = np.full(n_cells, np.nan) # found spike times per cell, NaN: unset (WAS 0!)
+    occ = np.full(n_units, np.nan) # found spike times per cell, NaN: unset
     row = 0
-    old_end = old_end0 # index of last found spike, old_end0 is used to reproduce MEX bug
+    old_end = -1 # index of last found spike
 
     for i in range(L):
         if codes[i] != anchor:
@@ -531,7 +533,7 @@ def _common_intervals(times, codes, window, n_cells, anchor, old_end0):
             if np.isnan(occ[c]):
                 occ[c] = times[j]
                 counter += 1
-            if counter == n_cells:
+            if counter == n_units:
                 out[row, 0] = times[j]
                 out[row, 1] = times[i]
                 old_end = i
@@ -540,22 +542,22 @@ def _common_intervals(times, codes, window, n_cells, anchor, old_end0):
             j -= 1
 
         # forwards search: latest occurrence per cell (if not yet complete)
-        if counter != n_cells:
+        if counter != n_units:
             j = i + 1
             while j < L and (times[j] - times[i]) < window and codes[j] != anchor:
                 c = codes[j]
                 if np.isnan(occ[c]):
                     counter += 1
                 occ[c] = times[j] # this could be inside if to keep first occurrence per cell
-                if counter == n_cells:
+                if counter == n_units:
                     cur_min = times[j] # first spike in this window
-                    for k in range(n_cells):
+                    for k in range(n_units):
                         if occ[k] < cur_min:
                             cur_min = occ[k]
                         if times[j] - occ[k] > window: # drop earliest found spike if this window is too wide
                             counter -= 1
                             occ[k] = np.nan
-                    if counter == n_cells:
+                    if counter == n_units:
                         out[row, 0] = cur_min
                         out[row, 1] = times[j]
                         old_end = j
@@ -567,9 +569,7 @@ def _common_intervals(times, codes, window, n_cells, anchor, old_end0):
 
 @njit(cache=True, nogil=True)
 def _grouped_coverage(times, units, starts, ends, n_units):
-    """Per-unit counts of spikes inside the intervals, each spike counted
-    at most once (same semantics as ExclusiveCountInIntervals, summed per
-    unit). times sorted; units: 0-based id per spike; closed intervals."""
+    """Per-unit counts of spikes inside closed intervals, each spike counted at most once."""
     counts = np.zeros(n_units, dtype=np.int64)
     n = times.shape[0]
     j = 0
@@ -601,8 +601,7 @@ def _z_test(s1, n1, s2, n2):
 
 @njit(cache=True, nogil=True)
 def _count_unit(flat_times, lo, hi, starts, ends):
-    """Spikes of one unit (flat_times[lo:hi], sorted) inside the closed
-    intervals, each counted once. Same semantics as ExclusiveCountInIntervals."""
+    """Spikes of one unit (flat_times[lo:hi], sorted) inside the closed intervals, each counted once."""
     j = lo
     total = 0
     for i in range(starts.shape[0]):

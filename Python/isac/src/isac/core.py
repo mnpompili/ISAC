@@ -124,41 +124,61 @@ def isac(spikes, window:float, threshold=None, n_min:int=None, max_size:int=None
     return merge_assemblies(assemblies, chunk=chunk_size)
 
 
-def defragment(assemblies, spikes, window:bool, threshold:float=np.inf, n_min:int=0, verbose:bool=None,
-               tolerance:float=0.0):
+def defragment(assemblies, spikes, window:float, threshold:float=None, n_min:int=None,
+               tolerance:float=None, verbose:bool=None):
     """Merge overlapping assemblies into larger ones
 
-    assemblies      : bool (n_assemblies, n_units)
-    threshold       : -inf skips the RateSSA test; default inf as in MATLAB
-    tolerance       : fraction of missing 3-member sub-assemblies allowed
-    Returns (assemblies, triplets), both bool matrices.
+    Smaller overlapping assemblies are combined iteratively into larger ones ("cliques") if: 1. the merged
+    group is built from compatible sub-assemblies and 2. it still passes the co-activation test
+
+    Parameters
+    ----------
+    assemblies : array_like of bool, shape (n_assemblies, n_units)
+        One row per assembly, one column per unit (column k is unit id k + 1, as returned
+        by `isac`). Every assembly must have at least 3 members.
+    spikes : array_like, shape (n_spikes, 2)
+        Columns are [timestamp, unit_id], unit ids 1-based. The number of
+        units must equal the number of columns of `assemblies`.
+    window : float
+        Assembly timescale used to evaluate co-activation (see `isac`).
+    threshold : float, optional
+        Z-score cutoff for a candidate merged assembly (affinity criterion only: each member must
+        fire more within the activations of the other members than the non-member population does).
+        Default: 2.5758 (two-sided 1%, equal to sqrt(2) * erfcinv(0.01) in MATLAB). Pass -inf to skip
+        the statistical test and accept all cliques.
+    n_min : int, optional
+        Minimum number of activations required for each member's test. Default: 0.
+    verbose : bool, optional
+        Print progress messages. Default: False.
+    tolerance : float, optional
+        Fraction (0 to 1) of a candidate's 3-member sub-assemblies allowed
+        to be missing from the initial fragments. Default: 0.
+
+    Returns
+    -------
+    assemblies : ndarray of bool, shape (n_merged, n_units)
+        Final assemblies, with duplicates and contained assemblies removed.
+    triplets : ndarray of bool, shape (n_triplets, n_units)
+        The initial lowest-order fragments used to build cliques.
     """
 
     times, units, n_units, flat_times, offsets, n_spikes = prepare_spikes(spikes)
-    window = float(window)
-    if not window > 0:
-        raise ValueError("window must be a positive number")
-
-    A = np.asarray(assemblies, dtype=bool)
-    if A.shape[0] == 0:
-        return A, np.zeros((0, A.shape[1]), dtype=bool)
-    if A.shape[1] != n_units:
-        raise ValueError("assemblies columns must equal the number of units in spikes")
-    if n_units ** 3 >= 2 ** 63:
-        raise ValueError("too many units for int64 triplet keys")
-    tol = float(tolerance)
+    assemblies, window, threshold, n_min, tolerance = parse_defrag_inputs(n_units, assemblies, window,
+                                                                          threshold, n_min, tolerance)
+    if assemblies.shape[0] == 0:
+        return assemblies, np.zeros((0, assemblies.shape[1]), dtype=bool)
 
     t0 = time.perf_counter()
     def log(msg, toc=True):
         if verbose: print(f"  [{time.perf_counter() - t0:7.1f}s] {msg}") if toc else print(msg)
-    log(f"Defragmenting {A.shape[0]} assemblies", False)
+    log(f"Defragmenting {assemblies.shape[0]} assemblies", False)
 
-    # ---- split every assembly into its smallest-size constituents
-    sizes = A.sum(axis=1)
+    # split every assembly into its smallest-size constituents
+    sizes = assemblies.sum(axis=1)
     min_size = int(sizes.min()); max_size = int(sizes.max())
     pieces = []
     for size in range(min_size, max_size + 1):
-        rows = A[sizes == size]
+        rows = assemblies[sizes == size]
         if rows.shape[0] == 0:
             continue
         mem = to_members(rows, size)
@@ -186,17 +206,18 @@ def defragment(assemblies, spikes, window:bool, threshold:float=np.inf, n_min:in
             break
 
         # prune candidates
-        cand, non_extend = prune(asmb, n_units, size, tol > 0)
+        cand, non_extend = prune(asmb, n_units, size, tolerance > 0)
         if cand.shape[0] == 0:
             break
 
         # find possible cliques
-        cliques, hits = find_cliques(cand, n_units, size, tri_keys, tol)
-        if tol > 0 and cliques.shape[0]:
+        cliques, hits = find_cliques(cand, n_units, size, tri_keys, tolerance)
+        if tolerance > 0 and cliques.shape[0]:
             cliques, idx = unique_rows(cliques, return_index=True)
             hits = [hits[i] for i in idx]
         log(f"{cliques.shape[0]} candidate {size + 1}-member cliques")
 
+        # confirm cliques
         if threshold == -np.inf:
             passed = np.ones(cliques.shape[0], dtype=bool)
         elif cliques.shape[0] == 0:
@@ -235,18 +256,22 @@ def compile_numba():
     np.cumsum(n_spikes, out=offsets[1:])
 
     # 1. extension
-    members_2d = np.arange(2, dtype=np.int64)[None,:]
+    members = np.arange(2, dtype=np.int64)[None,:]
     skip_ptr = np.zeros(2, dtype=np.int64)
     skip_idx = np.zeros(0, dtype=np.int64)
     z = np.empty((1, n_units))
-    extend_parallel(times, units, flat_times, offsets, n_spikes, members_2d,
+    extend_parallel(times, units, flat_times, offsets, n_spikes, members,
                      skip_ptr, skip_idx, window, threshold[0], n_min, z)
 
     # 2. confirmation
     assembly_id = [0]; neuron_id = np.array([2])
-    cand = np.ascontiguousarray(np.concatenate([members_2d[assembly_id], neuron_id[:,None]], axis=1))
+    cand = np.ascontiguousarray(np.concatenate([members[assembly_id], neuron_id[:,None]], axis=1))
     passes = np.empty(cand.shape[0], dtype=np.bool_)
     confirm_parallel(times, units, flat_times, offsets, n_spikes, cand,
-                 neuron_id.astype(np.int64), window, threshold[0], threshold[1], False, passes)
+                 neuron_id.astype(np.int64), window, threshold[0], threshold[1], passes)
+
+    # 3. defragmentation
+    rate_cliques_parallel(times, units, flat_times, offsets, n_spikes, members, window,
+                          threshold[0], n_min, passes)
 
     return

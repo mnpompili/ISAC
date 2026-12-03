@@ -411,7 +411,7 @@ for j=1:length(members) % Consider each member neuron separately
         % if zItself(j,without)>threshold, then neuron j has significantly more of its spikes participating in a complete assembly activation
         % than an activation of the assembly without one member ("incomplete" activations)
     end
-    if any(~(zItself(j,:)>threshold(2))), pass = false; assembly(members(j))=0; return; end % if any of the members does not pass any more, abort any further tests
+    if any(~(zItself(j,nonj)>threshold(2))), pass = false; assembly(members(j)) = 0; return; end % if any of the members does not pass any more, abort any further tests
 end
 
 function varargout = helper_ApplyConstraints(assemblies,groupID,constraints,skipCell)
